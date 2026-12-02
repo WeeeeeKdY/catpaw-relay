@@ -234,6 +234,27 @@ python3 catpaw-anthropic-relay.py --port 8790
 - 若日志出现 `工具名冲突，自动改名重试: xxx -> pi_xxx` 属于正常自愈行为。
 - GPT / GLM / LongCat 系模型没有这个限制，工具名原样透传。
 
+**工具调用报 `path: missing` / `content: missing`（字段名不对）：**
+- 现象：模型要写文件，但参数是 `file_path` / `contents`，客户端报校验失败。
+- 原因：CatPaw 服务端在 gateway（AGENT）通道**强制注入一套内置工具**
+  （`write` / `read_file` / `string_replace` / `run_terminal_cmd` …），模型会直接
+  调它们而忽略客户端通过 `agentModeConfig.mcpTools` 声明的工具（实测：只声明
+  `pi_write`，deepseek 照样调内置 `write`）。内置工具用的是 CatPaw 的字段名。
+- 修复：Relay 出站前做一次桥接（`_bridge_tool_call`）：
+  - 工具名：`read_file→read`、`string_replace/MultiEdit→edit`、
+    `run_terminal_cmd→bash`、`list_dir→ls`、`grep_search→grep`、
+    `file_search/glob_file_search→glob|find`、`web_fetch→webfetch`、
+    `todo_write→todo`、`CallMcpTool→对应 MCP 工具`
+  - 参数名：`file_path/target_file→path`、`contents→content`、
+    `old_string/new_string→oldText/newText`、`query→pattern` 等；
+    并丢掉 `explanation` / `is_instructions` 这类客户端用不上的字段
+  - 客户端没声明对应工具时**原样透传**，让客户端自己报错，不静默吞掉
+- 因为要改写参数，流式下工具参数改为「攒齐再发」（正文/思考仍逐字流式）。
+- 注意：另外两种声明同名工具会直接 400 —— `Duplicate function declaration`
+  （Gemini 系）与 `Tool names must be unique`（gateway 通道），故冲突名统一
+  加 `pi_` 前缀后再发（见上文）。
+- agent 通道（`CATPAW_RELAY_AGENT_CHANNEL=1`）不受此问题影响。
+
 **模型回答很慢（尤其 deepseek）：**
 - Relay 会把你选的 thinking 档位（Pi 的 `thinking.budget_tokens`）映射成上游
   `effort`：≤2048 → `low`，≤8192 → `medium`，更大 → `high`；关闭则 `thinking=false`。

@@ -1170,6 +1170,140 @@ class ToolCallAccumulator:
 # HTTP handler
 # ======================================================================
 
+# ======================================================================
+# 内置工具桥接（gateway 通道用）
+#
+# CatPaw 服务端在 AGENT 通道里会强制注入一套内置工具（write / read_file /
+# string_replace / run_terminal_cmd ...），模型会直接调它们，而客户端通过
+# agentModeConfig.mcpTools 声明的工具基本用不上（实测：只声明 pi_write，模型
+# 照样调内置 write）。内置工具的参数名是 CatPaw 那套：
+#   write(file_path, contents)              vs Pi 的 write(path, content)
+#   read_file(target_file, offset, limit)   vs Pi 的 read(path, offset, limit)
+#   string_replace(file_path, old_string, new_string) vs edit(path, oldText, newText)
+# 不翻译的话客户端会报 “path: missing / content: missing”。
+# ======================================================================
+
+# 内置工具名 -> 客户端同名工具的候选名（取第一个客户端真正声明了的）
+BUILTIN_NAME_BRIDGE = {
+    "read_file": ("read",),
+    "string_replace": ("edit",),
+    "MultiEdit": ("edit",),
+    "run_terminal_cmd": ("bash",),
+    "list_dir": ("ls",),
+    "grep_search": ("grep",),
+    "file_search": ("glob", "find"),
+    "glob_file_search": ("glob", "find"),
+    "web_fetch": ("webfetch", "web_fetch"),
+    "todo_write": ("todo",),
+}
+
+# 参数别名：内置工具的参数名 -> 客户端工具的参数名
+TOOL_ARG_ALIASES = {
+    "file_path": "path",
+    "filepath": "path",
+    "target_file": "path",
+    "target_directory": "path",
+    "directory": "path",
+    "contents": "content",
+    "file_text": "content",
+    "old_string": "oldText",
+    "new_string": "newText",
+    "replace_all": "replaceAll",
+    "query": "pattern",
+    "glob_pattern": "pattern",
+    "include_pattern": "glob",
+    "cmd": "command",
+    "urls": "url",
+    "case_insensitive": "ignoreCase",
+    "context_lines": "context",
+    "head_limit": "limit",
+}
+
+# 内置工具里对客户端无意义、可以直接丢掉的参数
+TOOL_ARG_DROP = {"explanation", "instructions", "is_background", "search_only_prs", "reason"}
+
+
+def _client_tool_schemas(body):
+    """客户端本次声明的工具名 -> input_schema。"""
+    out = {}
+    for t in (body or {}).get("tools") or []:
+        if isinstance(t, dict) and t.get("name"):
+            out[t["name"]] = t.get("input_schema") or {}
+    return out
+
+
+def _bridge_tool_call(name, args_json, schemas):
+    """内置工具调用 -> 客户端工具调用。返回 (工具名, 参数 JSON 字符串)。
+
+    客户端没声明对应工具时原样透传（让客户端自己报错，不静默吞掉）。
+    参数本来就合客户端 schema 时也原样返回，不做多余重写。
+    """
+    restored = _restore_tool_name(name) or "unknown"
+    raw = args_json or ""
+    try:
+        args = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return restored, raw
+    if not isinstance(args, dict):
+        return restored, raw
+
+    # CallMcpTool(server, toolName, arguments) -> 直接转发给对应 MCP 工具
+    if restored == "CallMcpTool":
+        inner = args.get("toolName") or args.get("tool_name") or ""
+        inner_args = args.get("arguments")
+        if inner in schemas and isinstance(inner_args, dict):
+            log("工具桥接: CallMcpTool -> %s" % inner)
+            return inner, json.dumps(inner_args, ensure_ascii=False)
+        return restored, raw
+
+    target = restored
+    if target not in schemas:
+        for cand in BUILTIN_NAME_BRIDGE.get(restored, ()):
+            if cand in schemas:
+                target = cand
+                break
+        else:
+            return restored, raw
+
+    schema = schemas.get(target) or {}
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        if target != restored:
+            log("工具桥接: %s -> %s" % (restored, target))
+        return target, raw
+
+    required = schema.get("required") or []
+    if all(k in props for k in args) and all(r in args for r in required):
+        # 参数已经合法，不动
+        return target, raw
+
+    fixed = {k: v for k, v in args.items() if k in props}
+    for k, v in args.items():
+        if k in props or k in TOOL_ARG_DROP:
+            continue
+        alias = TOOL_ARG_ALIASES.get(k)
+        if alias and alias in props and alias not in fixed:
+            fixed[alias] = v
+    for k, v in args.items():
+        if k in props or k in TOOL_ARG_DROP or TOOL_ARG_ALIASES.get(k) in fixed:
+            continue
+        # 兜底模糊匹配：file_path -> path、contents -> content
+        key = str(k).lower().replace("_", "")
+        for p in props:
+            pl = p.lower()
+            if p not in fixed and (pl in key or key in pl):
+                fixed[p] = v
+                break
+
+    if set(fixed) == set(args):
+        return target, raw
+    log(
+        "工具桥接: %s -> %s 参数 %s -> %s"
+        % (restored, target, sorted(args), sorted(fixed))
+    )
+    return target, json.dumps(fixed, ensure_ascii=False)
+
+
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1342,16 +1476,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._anthropic_error(502, "api_error", gw_err)
                 return
             if stream:
-                self._handle_stream(catpaw_resp, req_model)
+                self._handle_stream(catpaw_resp, req_model, body)
             else:
-                self._handle_non_stream(catpaw_resp, req_model)
+                self._handle_non_stream(catpaw_resp, req_model, body)
 
     # ---------- gateway 响应转换（纯文本 + 工具调用） ----------
 
-    def _handle_non_stream(self, catpaw_resp, req_model):
+    def _handle_non_stream(self, catpaw_resp, req_model, body=None):
         text_parts = []
         think_parts = []
         acc = ToolCallAccumulator()
+        schemas = _client_tool_schemas(body)
         usage_in = usage_out = 0
         actual_model = req_model
         while True:
@@ -1400,12 +1535,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         if text:
             content.append({"type": "text", "text": text})
         for _oi, cur in acc.sorted_items():
+            _nm, _argj = _bridge_tool_call(cur["name"], cur["args"], schemas)
             content.append(
                 {
                     "type": "tool_use",
                     "id": cur["id"] or ("toolu_" + uuid.uuid4().hex[:10]),
-                    "name": _restore_tool_name(cur["name"]) or "unknown",
-                    "input": _parse_tool_args(cur["args"]),
+                    "name": _nm,
+                    "input": _parse_tool_args(_argj),
                 }
             )
 
@@ -1423,7 +1559,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_stream(self, catpaw_resp, req_model):
+    def _handle_stream(self, catpaw_resp, req_model, body=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1434,6 +1570,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         actual_model = req_model
         usage_in = usage_out = 0
         acc = ToolCallAccumulator()
+        schemas = _client_tool_schemas(body)
+        # 待发送的工具调用：参数要用客户端字段名重写，所以得攒齐再发。
+        pending_calls = []
 
         block_index_of = {}
         next_ai = 0
@@ -1457,6 +1596,40 @@ class RelayHandler(BaseHTTPRequestHandler):
             started.add(ai)
             self._sse("content_block_start", {"type": "content_block_start", "index": ai, "content_block": blk})
             return ai
+
+        def flush_call(oi):
+            """把一个工具调用合成为一块发出去（参数名已转成客户端字段名）。"""
+            ai = block_index_of.get(oi)
+            if ai is None or ai in started:
+                return
+            cur = acc.calls.get(oi) or {}
+            name, args_json = _bridge_tool_call(cur.get("name") or "", cur.get("args") or "", schemas)
+            started.add(ai)
+            self._sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": ai,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": cur.get("id") or ("toolu_" + uuid.uuid4().hex[:10]),
+                        "name": name or "unknown",
+                        "input": {},
+                    },
+                },
+            )
+            self._sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": ai,
+                    "delta": {"type": "input_json_delta", "partial_json": args_json or "{}"},
+                },
+            )
+
+        def flush_all_calls():
+            while pending_calls:
+                flush_call(pending_calls.pop(0))
 
         self._sse(
             "message_start",
@@ -1536,42 +1709,25 @@ class RelayHandler(BaseHTTPRequestHandler):
                 content = delta.get("content")
                 if content:
                     if text_ai is None:
+                        # 正文要开新块：先把攒着的工具调用发出去，保证块顺序
+                        flush_all_calls()
                         text_ai = open_block("text")
                     self._sse(
                         "content_block_delta",
                         {"type": "content_block_delta", "index": text_ai, "delta": {"type": "text_delta", "text": content}},
                     )
 
-                for oi, fragment in acc.add(_delta_tool_calls(delta)):
-                    ai = block_index_of.get(oi)
-                    if ai is None:
-                        ai = next_ai
+                # 工具调用：参数需要用客户端字段名重写，所以先攒齐、等这个调用
+                # 收完（换成下一个 index，或流结束）再一次性发。
+                for oi, _fragment in acc.add(_delta_tool_calls(delta)):
+                    if oi not in block_index_of:
+                        block_index_of[oi] = next_ai
                         next_ai += 1
-                        block_index_of[oi] = ai
-                    if ai not in started:
-                        started.add(ai)
-                        cur = acc.calls[oi]
-                        self._sse(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": ai,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": cur["id"] or ("toolu_" + uuid.uuid4().hex[:10]),
-                                    "name": _restore_tool_name(cur["name"]) or "unknown",
-                                    "input": {},
-                                },
-                            },
-                        )
-                    self._sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": ai,
-                            "delta": {"type": "input_json_delta", "partial_json": fragment},
-                        },
-                    )
+                    if oi not in pending_calls:
+                        pending_calls.append(oi)
+                    while len(pending_calls) > 1:
+                        flush_call(pending_calls.pop(0))
+            flush_all_calls()
         except Exception as e:
             self._sse(
                 "error",
