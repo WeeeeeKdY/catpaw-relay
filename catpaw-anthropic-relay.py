@@ -233,6 +233,19 @@ def _delta_tool_calls(delta):
     return delta.get("toolCalls") or delta.get("tool_calls")
 
 
+def _delta_reasoning(delta):
+    """gateway SSE 的 delta 里思考增量。
+
+    上游（deepseek / kimi / glm / gemini / longcat 等）在 `thinking:true` 时
+    用 `reasoningContent` 吐思维链，与正文 `content` 分帧下发；
+    少数实现用下划线风格 `reasoning_content`。取不到说明该模型不吐思考
+    （实测 gpt-6.x-sol、minimax-m3 就是纯正文）。
+    """
+    if not isinstance(delta, dict):
+        return None
+    return delta.get("reasoningContent") or delta.get("reasoning_content")
+
+
 # ======================================================================
 # gateway 通道（纯文本 + 工具闭环，对齐 CatPaw IDE 面板实抓协议）
 # ======================================================================
@@ -405,6 +418,45 @@ def _gw_tools(anthropic):
     return mcp_tools
 
 
+# Pi 的 thinking 档位 -> budget_tokens：minimal 1024 / low 2048 /
+# medium 8192 / high 16384。上游只认 low / medium / high，
+# 本表用于把 budget 反推回档位（阈值取档位上限）。
+def _user_model_params(anthropic):
+    """把客户端 thinking 设置映射成上游 userModelParams。
+
+    上游靠 thinking/effort 控制推理量；deepseek 这类模型的思考长度对
+    effort 极其敏感（effort=high 时单轮推理可达 1.4 万字符，耗时 30s+），
+    所以必须尊重客户端选定的档位，而不是一律拉满 high。
+    环境变量 CATPAW_RELAY_EFFORT=low|medium|high 可强制指定档位。
+    """
+    base = {"context": "204800"}
+    th = anthropic.get("thinking")
+    if isinstance(th, dict):
+        t = str(th.get("type") or "").lower()
+        if t in ("disabled", "off", "none", "false"):
+            base["thinking"] = "false"
+            return base
+        budget = th.get("budget_tokens")
+        if isinstance(budget, int) and budget > 0:
+            if budget <= 2048:
+                effort = "low"
+            elif budget <= 8192:
+                effort = "medium"
+            else:
+                effort = "high"
+        else:
+            effort = "high"
+    else:
+        # 不带 thinking 字段的客户端（curl / Claude Code 等）沿用旧默认
+        effort = "high"
+    forced = (os.environ.get("CATPAW_RELAY_EFFORT") or "").strip().lower()
+    if forced in ("low", "medium", "high"):
+        effort = forced
+    base["thinking"] = "true"
+    base["effort"] = effort
+    return base
+
+
 def build_gateway_body(anthropic, code):
     """Anthropic Messages 整体转 gateway /api/gpt/openai/stream 请求体。
 
@@ -525,7 +577,7 @@ def build_gateway_body(anthropic, code):
         "conversationId": conversation_id,
         "triggerMode": "AGENT",
         "userModelTypeCode": code,
-        "userModelParams": {"context": "204800", "thinking": "true", "effort": "high"},
+        "userModelParams": _user_model_params(anthropic),
     }
     mcp_tools = _gw_tools(anthropic)
     if mcp_tools:
@@ -1271,11 +1323,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._handle_agent_non_stream(catpaw_resp, req_model, sess, items, full_sig, first_ev)
         else:
             log(
-                "请求: model=%s tools=%d msgs=%d (gateway 通道)"
+                "请求: model=%s tools=%d msgs=%d thinking=%s effort=%s (gateway 通道)"
                 % (
                     req_model,
                     len(body.get("tools") or []),
                     len(body.get("messages") or []),
+                    _user_model_params(body).get("thinking"),
+                    _user_model_params(body).get("effort", "-"),
                 )
             )
             # Gemini 系模型可能因工具名与内置函数声明重名而 400（错误包在
@@ -1294,6 +1348,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _handle_non_stream(self, catpaw_resp, req_model):
         text_parts = []
+        think_parts = []
         acc = ToolCallAccumulator()
         usage_in = usage_out = 0
         actual_model = req_model
@@ -1326,12 +1381,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                 usage_out = u.get("completion_tokens", usage_out)
             choices = d.get("choices") or []
             delta = (choices[0].get("delta") or {}) if choices else {}
+            # 思维链：正文开始后到的 reasoning 丢弃，保持 thinking 在前。
+            reasoning = _delta_reasoning(delta)
+            if reasoning and not text_parts:
+                think_parts.append(reasoning)
             text_delta = delta.get("content")
             if text_delta:
                 text_parts.append(text_delta)
             acc.add(_delta_tool_calls(delta))
 
         content = []
+        think = "".join(think_parts)
+        if think:
+            content.append({"type": "thinking", "thinking": think, "signature": ""})
         text = "".join(text_parts)
         if text:
             content.append({"type": "text", "text": text})
@@ -1372,9 +1434,27 @@ class RelayHandler(BaseHTTPRequestHandler):
         acc = ToolCallAccumulator()
 
         block_index_of = {}
-        next_ai = 1
+        next_ai = 0
         started = set()
         stopped = set()
+        # 思考块（thinking）必须在正文之前，索引按开启顺序分配：
+        # 模型吐思维链时 0=thinking、1=text、工具从 2 起；
+        # 不吐思维链时维持历史行为 0=text、工具从 1 起。
+        think_ai = None
+        text_ai = None
+
+        def open_block(kind):
+            """按需开启一个正文块（thinking / text），返回其 index。"""
+            nonlocal next_ai
+            ai = next_ai
+            next_ai += 1
+            if kind == "thinking":
+                blk = {"type": "thinking", "thinking": "", "signature": ""}
+            else:
+                blk = {"type": "text", "text": ""}
+            started.add(ai)
+            self._sse("content_block_start", {"type": "content_block_start", "index": ai, "content_block": blk})
+            return ai
 
         self._sse(
             "message_start",
@@ -1392,11 +1472,6 @@ class RelayHandler(BaseHTTPRequestHandler):
                 },
             },
         )
-        self._sse(
-            "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        )
-        started.add(0)
 
         try:
             while True:
@@ -1439,11 +1514,30 @@ class RelayHandler(BaseHTTPRequestHandler):
 
                 choices = d.get("choices") or []
                 delta = (choices[0].get("delta") or {}) if choices else {}
-                content = delta.get("content")
-                if content:
+
+                # 思维链：只在还没开任何块、或刚开的就是 thinking 时输出
+                # （thinking 在 Anthropic 协议里必须排最前面）。已经出了正文或
+                # 工具调用之后再来的 reasoning 丢弃。
+                reasoning = _delta_reasoning(delta)
+                if reasoning and (think_ai is not None or not started):
+                    if think_ai is None:
+                        think_ai = open_block("thinking")
                     self._sse(
                         "content_block_delta",
-                        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": content}},
+                        {
+                            "type": "content_block_delta",
+                            "index": think_ai,
+                            "delta": {"type": "thinking_delta", "thinking": reasoning},
+                        },
+                    )
+
+                content = delta.get("content")
+                if content:
+                    if text_ai is None:
+                        text_ai = open_block("text")
+                    self._sse(
+                        "content_block_delta",
+                        {"type": "content_block_delta", "index": text_ai, "delta": {"type": "text_delta", "text": content}},
                     )
 
                 for oi, fragment in acc.add(_delta_tool_calls(delta)):
@@ -1484,6 +1578,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
+        # 上游什么都没吐（极少数空回复）：补一个空 text 块，保持协议完整。
+        # 注意：只有单有工具调用时不补，否则会多出个空 text 块被 Pi 当成空正文。
+        if not started:
+            open_block("text")
+
         for ai in sorted(list(started)):
             if ai not in stopped:
                 self._sse("content_block_stop", {"type": "content_block_stop", "index": ai})
@@ -1508,13 +1607,16 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _agent_events_blocks(self, catpaw_resp, sess, first_ev=None):
         """遍历 agent SSE，把累计式 content 转成增量事件。
 
-        返回 generator，逐次 yield ("text", delta) 或
-        ("tool_start", callId, name) 或 ("tool_delta", callId, delta)。
+        返回 generator，逐次 yield ("thinking", delta) 或 ("text", delta) 或
+        ("tool_start", callId, name, ai) 或 ("tool_delta", callId, delta, ai)。
         内部维护累计状态。first_ev 为 agent_stream 已预读的首个事件。
+
+        块索引：thinking=0、text=1、工具从 2 起（与 gateway 通道保持一致）。
         """
         text_prev = ""
+        think_prev = ""
         calls = {}
-        next_ai = 1
+        next_ai = 2
 
         def _iter():
             if first_ev is not None:
@@ -1524,7 +1626,15 @@ class RelayHandler(BaseHTTPRequestHandler):
         for ev in _iter():
             msg = ev.get("message") or {}
             for blk in msg.get("content") or []:
-                if blk.get("type") == "text" and blk.get("text"):
+                btype = blk.get("type")
+                if btype in ("thinking", "reasoning") and blk.get("thinking") is not None:
+                    full = blk.get("thinking") or ""
+                    if full.startswith(think_prev):
+                        delta = full[len(think_prev):]
+                        if delta:
+                            think_prev = full
+                            yield ("thinking", delta)
+                elif btype == "text" and blk.get("text"):
                     full = blk["text"]
                     if full.startswith(text_prev):
                         delta = full[len(text_prev):]
@@ -1570,7 +1680,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         usage_in = usage_out = 0
         started_blocks = set()
         finished_ok = False
-        # text block 固定 index 0；工具块从 1 开始
+        # 块索引：thinking=0、text=1、工具从 2 起（未见思维链时 text 仍在 1，
+        # 空块不发，不影响客户端）。
+        THINK_AI, TEXT_AI = 0, 1
+        think_open = False
+        text_open = False
         try:
             self._sse(
                 "message_start",
@@ -1588,18 +1702,46 @@ class RelayHandler(BaseHTTPRequestHandler):
                     },
                 },
             )
-            self._sse(
-                "content_block_start",
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            )
-            started_blocks.add(0)
+
+            def open_text():
+                nonlocal text_open
+                if not text_open:
+                    text_open = True
+                    started_blocks.add(TEXT_AI)
+                    self._sse(
+                        "content_block_start",
+                        {"type": "content_block_start", "index": TEXT_AI, "content_block": {"type": "text", "text": ""}},
+                    )
 
             has_tool_use = False
             for kind, *args in self._agent_events_blocks(catpaw_resp, sess, first_ev=first_ev):
-                if kind == "text":
+                if kind == "thinking":
+                    # thinking 必须排最前面：已经出过正文/工具块的 reasoning 丢弃。
+                    if think_open or (not started_blocks):
+                        if not think_open:
+                            think_open = True
+                            started_blocks.add(THINK_AI)
+                            self._sse(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": THINK_AI,
+                                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                                },
+                            )
+                        self._sse(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": THINK_AI,
+                                "delta": {"type": "thinking_delta", "thinking": args[0]},
+                            },
+                        )
+                elif kind == "text":
+                    open_text()
                     self._sse(
                         "content_block_delta",
-                        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": args[0]}},
+                        {"type": "content_block_delta", "index": TEXT_AI, "delta": {"type": "text_delta", "text": args[0]}},
                     )
                 elif kind == "tool_start":
                     callId, name, ai = args
@@ -1633,9 +1775,12 @@ class RelayHandler(BaseHTTPRequestHandler):
                     usage_in = u.get("prompt_tokens", usage_in)
                     usage_out = u.get("completion_tokens", usage_out)
 
+            # 上游一个字都没吐（极少数空回复）：补一个空 text 块，保持协议完整。
+            if not started_blocks:
+                open_text()
+
             for ai in sorted(started_blocks):
                 self._sse("content_block_stop", {"type": "content_block_stop", "index": ai})
-
             self._sse(
                 "message_delta",
                 {
@@ -1676,12 +1821,15 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _handle_agent_non_stream(self, catpaw_resp, req_model, sess, items, full_sig, first_ev=None):
         text = ""
+        think = ""
         tool_uses = []
         usage_in = usage_out = 0
         finished_ok = False
         try:
             for kind, *args in self._agent_events_blocks(catpaw_resp, sess, first_ev=first_ev):
-                if kind == "text":
+                if kind == "thinking":
+                    think += args[0]
+                elif kind == "text":
                     text += args[0]
                 elif kind == "tool_start":
                     callId, name, ai = args
@@ -1698,6 +1846,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                     usage_out = u.get("completion_tokens", usage_out)
 
             content = []
+            if think:
+                content.append({"type": "thinking", "thinking": think, "signature": ""})
             if text:
                 content.append({"type": "text", "text": text})
             for tu in tool_uses:

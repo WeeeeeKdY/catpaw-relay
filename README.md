@@ -234,6 +234,15 @@ python3 catpaw-anthropic-relay.py --port 8790
 - 若日志出现 `工具名冲突，自动改名重试: xxx -> pi_xxx` 属于正常自愈行为。
 - GPT / GLM / LongCat 系模型没有这个限制，工具名原样透传。
 
+**模型回答很慢（尤其 deepseek）：**
+- Relay 会把你选的 thinking 档位（Pi 的 `thinking.budget_tokens`）映射成上游
+  `effort`：≤2048 → `low`，≤8192 → `medium`，更大 → `high`；关闭则 `thinking=false`。
+- 推理型模型对 `effort` 极其敏感：实测 `deepseek-v4.1-flash-1017` 在同一道题上
+  `high` 单轮推理 1.4 万字符/38s，`low` 降到 2-5 千字符/8-11s，`thinking=false` 约 5s。
+- 想让 deepseek 变快，在 Pi 里把 thinking level 调到 `low` 或关闭即可，不必改 relay。
+- 日志里 `thinking=... effort=...` 可以看到本次请求实际用的档位；
+  环境变量 `CATPAW_RELAY_EFFORT=low|medium|high` 可临时强制档位（调试用）。
+
 ## CLI: catpaw-switch
 
 一个命令行工具，直接操作 CC Switch 的 SQLite 数据库，无需打开桌面应用即可切换 provider。
