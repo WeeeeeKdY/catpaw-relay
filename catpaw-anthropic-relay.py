@@ -429,7 +429,9 @@ def _user_model_params(anthropic):
     所以必须尊重客户端选定的档位，而不是一律拉满 high。
     环境变量 CATPAW_RELAY_EFFORT=low|medium|high 可强制指定档位。
     """
-    base = {"context": "204800"}
+    # 发给上游的 context 声明；默认 204800，可用环境变量覆盖。
+    # 注意这只是「告诉上游我预期多长」，是否真能超长由上游模型决定。
+    base = {"context": (os.environ.get("CATPAW_RELAY_CONTEXT") or "204800").strip()}
     th = anthropic.get("thinking")
     if isinstance(th, dict):
         t = str(th.get("type") or "").lower()
